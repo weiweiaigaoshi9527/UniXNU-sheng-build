@@ -360,6 +360,26 @@ jobs:
 
       - name: fetch the driver sources
         run: |
+          # freebsd-src releng/15.1 is a moving branch: the Ath12kWifi source lock pins an
+          # older commit (95719d8a...), so a plain --branch clone lands on the new tip and
+          # fetch-sources.py refuses it. Pre-create deps/freebsd at the locked commit with
+          # the same sparse paths; fetch-sources.py then verifies and reuses it.
+          f=device/drivers/Ath12kWifi/deps/freebsd
+          if [ ! -d "$f/.git" ]; then
+            mkdir -p "$f"
+            git -C "$f" init -q
+            git -C "$f" remote add origin https://github.com/freebsd/freebsd-src.git
+            if git -C "$f" fetch --depth 1 --filter=blob:none origin 95719d8a895bf8170851e9844d9b4092b1d2b6fe; then
+              git -C "$f" sparse-checkout init --cone
+              git -C "$f" checkout -q FETCH_HEAD
+            else
+              git -C "$f" fetch --filter=blob:none --depth 500 origin releng/15.1
+              git -C "$f" sparse-checkout init --cone
+              git -C "$f" checkout -q 95719d8a895bf8170851e9844d9b4092b1d2b6fe
+            fi
+            git -C "$f" sparse-checkout set --cone /sys/compat/linuxkpi /sys/net80211 /sys/sys
+            git -C "$f" rev-parse HEAD
+          fi
           # drivers/*/deps are not committed; each submodule carries tools/fetch-sources.sh
           # that installs the exact locked revisions (linux sparse clone, freebsd-src, wpa_supplicant tarball).
           for d in device/drivers/*/; do
