@@ -73,6 +73,23 @@ jobs:
           export MAMBA_ROOT_PREFIX="$CONDA/root"
           "$CONDA/bin/micromamba" create -y -p "$CONDA/env" -c conda-forge \
             clang clangxx llvm-tools lld cmake ninja dtc bison pkgconf zstd glslang shaderc spirv-tools
+          # Homebrew's llvm formula is NOT installed on this runner, yet `brew --prefix llvm`
+          # still prints /usr/local/opt/llvm without failing. Several build scripts do
+          # `llvm = Path(run(['brew', '--prefix', 'llvm'])) / 'bin'` and then exec
+          # <llvm>/llvm-objcopy (build-adreno740-accelerator.py, build-sheng-hid-input.py) or
+          # llvm-objdump (check-adreno-hfi-*.py), which dies with FileNotFoundError.
+          # Point that prefix at the conda-forge LLVM (llvm-tools ships llvm-objcopy/objdump/nm).
+          llvm_prefix="$(brew --prefix llvm 2>/dev/null || echo /usr/local/opt/llvm)"
+          if [ ! -x "$llvm_prefix/bin/llvm-objcopy" ]; then
+            if [ -d "$llvm_prefix" ] && [ ! -L "$llvm_prefix" ]; then
+              sudo -n rm -rf "$llvm_prefix"
+            fi
+            sudo -n mkdir -p "$(dirname "$llvm_prefix")"
+            sudo -n ln -sfn "$CONDA/env" "$llvm_prefix"
+            echo "linked $llvm_prefix -> $CONDA/env (conda-forge LLVM)"
+          fi
+          "$llvm_prefix/bin/llvm-objcopy" --version | head -1
+          "$llvm_prefix/bin/llvm-objdump" --version | head -1
           # mtools is not on conda-forge: build from source (tiny)
           curl -fsSL "https://ftp.gnu.org/gnu/mtools/mtools-4.0.50.tar.gz" -o /tmp/mtools.tar.gz
           tar -xzf /tmp/mtools.tar.gz -C /tmp
