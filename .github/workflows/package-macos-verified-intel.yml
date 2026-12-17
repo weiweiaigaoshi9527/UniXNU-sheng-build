@@ -127,6 +127,23 @@ jobs:
           done
           [ "$ok" = 1 ]
 
+      # Ported from package-macos-official.yml: a cold kernel build spends ~50 minutes
+      # recompiling XNU and dies in the bootstrap ld pass unless xnu-work already carries
+      # the archives. The cache is saved even when a later stage fails, so a retry after
+      # a package step failure skips the kernel build entirely.
+      - name: Restore the kernel compile records
+        id: xnu-cache
+        uses: actions/cache/restore@v4
+        with:
+          key: sheng-macos27-kernel-v1-d509f7e4757a27f5-${{ github.run_id }}
+          restore-keys: |
+            sheng-macos27-kernel-v1-d509f7e4757a27f5-
+          path: |
+            UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/xnu-inputs.json
+            UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/tree/.cache/xnu-work
+            UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/tree/.cache/fakeroot
+            UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/tree/build/xnu
+
       - name: platform seed
         env:
           seed: ${{ secrets.UNIXNU_UNIQUE_CHIP_ID }}
@@ -326,6 +343,19 @@ jobs:
           grep -rn 'timeout=10800' UniXNU/out | head -3 || echo "  (no generated 1800s timeout left)"
           exit 0
 
+      - name: Restore the signed root policies
+        id: policy-cache
+        uses: actions/cache/restore@v4
+        with:
+          key: sheng-rootpolicies-macos-27.3-26C5035r-v1-${{ github.run_id }}
+          restore-keys: |
+            sheng-rootpolicies-macos-27.3-26C5035r-v1-
+          path: |
+            device/scripts/policies/macos-27.3-26C5035r
+            UniXNU/build/verified-root-OS/hashes.bin
+            UniXNU/build/verified-root-SystemOS/hashes.bin
+            UniXNU/build/verified-root-App/hashes.bin
+
       - name: sign the root policies (trusted-key + manifest headers + vroot tables)
         working-directory: device
         env:
@@ -333,6 +363,18 @@ jobs:
         run: |
           set -euo pipefail
           brew install openssl@3 >/dev/null 2>&1 || true
+          # The signing step spends ~35 minutes decrypting three ~10 GiB disk windows and
+          # hashing every file; its outputs are deterministic for this profile, so reuse
+          # them when the cache above restored a previous run's result.
+          if [ -f scripts/policies/macos-27.3-26C5035r/OS/manifest.header.bin ] && \
+             [ -f scripts/policies/macos-27.3-26C5035r/SystemOS/manifest.header.bin ] && \
+             [ -f scripts/policies/macos-27.3-26C5035r/App/manifest.header.bin ] && \
+             [ -f ../UniXNU/build/verified-root-OS/hashes.bin ] && \
+             [ -f ../UniXNU/build/verified-root-SystemOS/hashes.bin ] && \
+             [ -f ../UniXNU/build/verified-root-App/hashes.bin ]; then
+            echo "root policies restored from cache; skipping decrypt and hash"
+            exit 0
+          fi
           mkdir -p build
           # 1. Decrypt and extract the three macOS windows (OS, SystemOS cryptex, App cryptex)
           #    as raw disk images, exactly as `unixnu build userdata` does internally:
@@ -373,6 +415,17 @@ jobs:
           ls -la scripts/policies/macos-27.3-26C5035r/OS scripts/policies/macos-27.3-26C5035r/SystemOS scripts/policies/macos-27.3-26C5035r/App
           echo "=== vroot hash tables ==="
           ls -la ../UniXNU/build/verified-root-OS/hashes.bin ../UniXNU/build/verified-root-SystemOS/hashes.bin ../UniXNU/build/verified-root-App/hashes.bin
+
+      - name: Save the signed root policies
+        if: steps.policy-cache.outputs.cache-matched-key == ''
+        uses: actions/cache/save@v4
+        with:
+          key: sheng-rootpolicies-macos-27.3-26C5035r-v1-${{ github.run_id }}
+          path: |
+            device/scripts/policies/macos-27.3-26C5035r
+            UniXNU/build/verified-root-OS/hashes.bin
+            UniXNU/build/verified-root-SystemOS/hashes.bin
+            UniXNU/build/verified-root-App/hashes.bin
 
       - name: userdata root image (macos-27)
         working-directory: device
@@ -528,6 +581,17 @@ jobs:
           seed="$(ls "$(pwd)/../UniXNU"/out/sheng/macos-*/*/runtime/data.dbr | head -1)"
           echo "seed: $seed"
           scripts/package.sh --os macos-27 --uefi ../uefi-sheng --data-ramdisk "$seed"
+
+      - name: Save the kernel compile records
+        if: always() && steps.xnu-cache.outputs.cache-matched-key == ''
+        uses: actions/cache/save@v4
+        with:
+          key: sheng-macos27-kernel-v1-d509f7e4757a27f5-${{ github.run_id }}
+          path: |
+            UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/xnu-inputs.json
+            UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/tree/.cache/xnu-work
+            UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/tree/.cache/fakeroot
+            UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/tree/build/xnu
 
       - name: pack release assets (zstd + split)
         run: |
