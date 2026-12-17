@@ -354,6 +354,8 @@ jobs:
           files=(device/drivers/*/tools/fetch-sources.py)
           echo "candidates: ${files[*]}"
           for f in "${files[@]}"; do
+            # device @9890389 ships: ["git", "-C", str(directory), "sparse-checkout", "add", "--skip-checks", *paths]
+            sed -i '' 's/"sparse-checkout", "add", "--skip-checks", \*paths/"sparse-checkout", "set", "--no-cone", *paths/' "$f"
             sed -i '' 's/"sparse-checkout", "add", \*source\["paths"\]/"sparse-checkout", "set", "--no-cone", *paths/' "$f"
             grep -n 'sparse-checkout' "$f" || echo "  (no sparse-checkout line in $f)"
           done
@@ -377,7 +379,7 @@ jobs:
               git -C "$f" sparse-checkout init --cone
               git -C "$f" checkout -q 95719d8a895bf8170851e9844d9b4092b1d2b6fe
             fi
-            git -C "$f" sparse-checkout set --cone /sys/compat/linuxkpi /sys/net80211 /sys/sys
+            git -C "$f" sparse-checkout set --cone sys/compat/linuxkpi sys/net80211 sys/sys
             git -C "$f" rev-parse HEAD
           fi
           # drivers/*/deps are not committed; each submodule carries tools/fetch-sources.sh
