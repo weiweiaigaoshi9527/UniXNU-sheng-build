@@ -63,6 +63,14 @@ jobs:
           ref: 8156d2e54a9f57818dc8b415a1a7dc28ad9ba4be # pinned by the official verified macos-lab.yml
           path: uefi-sheng
           submodules: recursive
+      # This repository's own helper scripts (apply-stock-dtb.py, patch-xnuprelink-layout.py).
+      # The three checkouts above all use explicit paths, so the wrapper repository itself is
+      # never in the workspace and $GITHUB_WORKSPACE/scripts does not exist.
+      - uses: actions/checkout@v4
+        with:
+          path: build-repo
+          sparse-checkout: scripts
+          persist-credentials: false
 
       - name: tools (Intel - conda-forge toolchain, no brew source builds)
         run: |
@@ -210,6 +218,72 @@ jobs:
             cp "$d/macos.config" "$d/ipados.config"
             echo "copied macos.config -> ipados.config"
           fi
+
+      - name: fit the macOS payload inside the qualified boot image
+        run: |
+          # board.toml at the pinned device revision asks for a 200 MiB macOS payload volume while
+          # the same file caps the boot image at 202375168 B (193 MiB), so pack stops with
+          # "boot image is 210907136 bytes, exceeding the qualified limit 202375168".
+          # Device revision 60566370 keeps the cap and drops the macOS payload to 187 MiB, so the
+          # cap is the real boot-partition bound: shrink the volume instead of raising the limit.
+          set -euo pipefail
+          python3 - <<'PY'
+          import pathlib, re, sys
+          path = pathlib.Path('device/board.toml')
+          text = path.read_text()
+          base = '["os_overrides"."macos-27.3-26C5035r".'
+
+          def table_block(header):
+              start = text.find(header + '\n')
+              if start < 0:
+                  return None
+              end = len(text)
+              for m in re.finditer(r'^\[', text[start + len(header):], re.M):
+                  end = start + len(header) + m.start()
+                  break
+              return start, end
+
+          limit = None
+          block = table_block(base + '"bootimg"]')
+          if block:
+              m = re.search(r'^"max_image_bytes"\s*=\s*(\d+)', text[block[0]:block[1]], re.M)
+              if m:
+                  limit = int(m.group(1))
+          if not limit:
+              print('no macOS bootimg max_image_bytes in the pinned board.toml; nothing to fit')
+              raise SystemExit(0)
+          reserve = 2 << 20  # boot header, loader and dtb overhead (~1.14 MiB observed)
+          cap = (limit - reserve) >> 20
+
+          block = table_block(base + '"payload"]')
+          if not block:
+              print('no macOS payload table; leaving the inherited size alone')
+              raise SystemExit(0)
+          body = text[block[0]:block[1]]
+          m = re.search(r'^"size_mib"\s*=\s*(\d+)', body, re.M)
+          if not m:
+              print('macOS payload table has no size_mib; leaving it alone')
+              raise SystemExit(0)
+          current = int(m.group(1))
+          if current <= cap:
+              print('macOS payload %d MiB already fits the %d MiB cap' % (current, cap))
+              raise SystemExit(0)
+          body = body[:m.start(1)] + str(cap) + body[m.end(1):]
+          path.write_text(text[:block[0]] + body + text[block[1]:])
+          print('macOS payload size_mib %d -> %d MiB (boot cap %d B)' % (current, cap, limit))
+          PY
+          grep -n 'macos-27.3-26C5035r."payload"' -A6 device/board.toml | grep -n 'size_mib' || echo '  (size_mib not shown by grep, non-fatal)'
+
+      - name: let the native __TEXT use the tail of its prelink hole
+        run: |
+          # XnuPrelink maps the native __TEXT as whole 4 KiB pages below the next retained
+          # segment; the source-storage runtime grows past that by 0x3a8 bytes (0x1db3a8 needed
+          # vs 0x1db000 of whole pages). The round-down only protects the next retained segment,
+          # and the hole already ends there, so its own sub-page tail is usable. Without this the
+          # build stops with: No room for 0x1db3a8 bytes in __PRELINK_TEXT.
+          set -euo pipefail
+          test -f UniXNU/kits/XnuPrelink/fileset_layout.py
+          python3 "$GITHUB_WORKSPACE/build-repo/scripts/patch-xnuprelink-layout.py" .
 
       - name: deps, preflight and patches (macos-27)
         working-directory: device
@@ -438,8 +512,34 @@ jobs:
           outdir="$(dirname "$(dirname "$img")")"
           echo "outdir: $outdir"
           mkdir -p ship
-          # zstd 多线程压缩：稀疏镜像压缩率远高于 gzip -1，体积更小、上传/下载更快
-          zstd -3 -T0 -c "$img" | split -b 1900m - ship/userdata-root.img.zst.part
+          # 打包前先腾空间：release 步骤之后 ipsw 解包镜像（OS ~11 GiB + Cryptex ~2.4 GiB）
+          # 与构建中间树都已无用，不清掉的话压缩流写到 ~10 GiB 时 runner 磁盘见底，
+          # 上一轮就在第 6 个分片上报 "split: ...: Invalid argument"。
+          du -sh UniXNU/out/ipsw "$outdir/tree/build" 2>/dev/null || true
+          rm -rf UniXNU/out/ipsw "$outdir/tree/build"
+          echo "--- free space before packing ---"
+          df -h . || true
+          echo "--- compress userdata ---"
+          zstd -3 -T0 -f -o ship/userdata-root.img.zst "$img"
+          size=$(stat -f%z ship/userdata-root.img.zst)
+          echo "userdata-root.img.zst: $size bytes"
+          chunk=$((1900 * 1000 * 1000))
+          if [ "$size" -le "$chunk" ]; then
+            echo "== single part ($size <= $chunk bytes), no split needed"
+          else
+            parts=$(( (size + chunk - 1) / chunk ))
+            echo "== splitting into $parts parts of $chunk bytes (GitHub asset cap 2 GiB)"
+            i=0
+            while [ "$i" -lt "$parts" ]; do
+              suffix=$(printf '%02x' "$i")
+              dd if=ship/userdata-root.img.zst of="ship/userdata-root.img.zst.part$suffix" \
+                 bs=1000000 skip=$((i * 1900)) count=1900 2>/dev/null
+              echo "  part$suffix $(stat -f%z "ship/userdata-root.img.zst.part$suffix") bytes"
+              i=$((i + 1))
+            done
+            rm -f ship/userdata-root.img.zst
+          fi
+          df -h . || true
           # 关键：boot.img/kernel.macho/data.dbr 是稀疏文件，macOS 26 runner 的 cp 会
           # 只复制出实际分配的稀疏占位（4MB 全零）而非完整内容。改用 cat 逐字节复制
           # （读满 st_size），并用 sha256 校验确保副本与源一致。
