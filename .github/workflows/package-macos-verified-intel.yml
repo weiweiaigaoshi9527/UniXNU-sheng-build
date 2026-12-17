@@ -64,7 +64,7 @@ jobs:
           path: uefi-sheng
           submodules: recursive
 
-      - name: tools (Intel: conda-forge toolchain, no brew source builds)
+      - name: tools (Intel - conda-forge toolchain, no brew source builds)
         run: |
           set -euo pipefail
           CONDA="$HOME/mamba"
