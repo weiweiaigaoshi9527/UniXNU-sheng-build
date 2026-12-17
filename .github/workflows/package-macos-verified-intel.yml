@@ -285,6 +285,33 @@ jobs:
           test -f UniXNU/kits/XnuPrelink/fileset_layout.py
           python3 "$GITHUB_WORKSPACE/build-repo/scripts/patch-xnuprelink-layout.py" .
 
+      - name: keep the conda clang out of the EDK II BaseTools host build
+        run: |
+          # The Intel runner's PATH starts with the conda-forge env, whose clang package
+          # installs bin/cc. EDK II BaseTools builds its host tools with make defaults
+          # (CC=cc, CXX=g++), so C would be compiled by conda clang while C++ and the
+          # link use Apple's /usr/bin/g++. Pin the host build to the Xcode toolchain
+          # (what the official arm64 workflow uses) and tolerate deprecation warnings.
+          python3 - <<'PY'
+          from pathlib import Path
+          path = Path('UniXNU/scripts/unixnu/package.py')
+          text = path.read_text()
+          anchor = ("    env = dict(os.environ, UNIXNU_EDK2=str(edk2), "
+                    "UNIXNU_BUILD_DIR=str(ctx.work / 'package'), JOBS=str(ctx.jobs))\n")
+          pin = (
+              "    env['CC'] = '/usr/bin/cc'\n"
+              "    env['CXX'] = '/usr/bin/g++'\n"
+              "    env['EXTRA_OPTFLAGS'] = (env.get('EXTRA_OPTFLAGS', '') + ' -Wno-error').strip()\n"
+          )
+          if pin not in text:
+              if anchor not in text:
+                  raise SystemExit('package.py: env line not found')
+              text = text.replace(anchor, anchor + pin, 1)
+              path.write_text(text)
+          print('package.py host toolchain pinned to /usr/bin/cc and /usr/bin/g++')
+          PY
+          grep -n "env\['CC'\]\|env\['CXX'\]\|EXTRA_OPTFLAGS" UniXNU/scripts/unixnu/package.py
+
       - name: deps, preflight and patches (macos-27)
         working-directory: device
         env:
@@ -598,3 +625,16 @@ jobs:
           path: |
             UniXNU/out/sheng/macos-*/*/runtime/data.dbr
             UniXNU/out/sheng/macos-*/*/runtime/inputs.json
+
+      - name: failure logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: failure-logs-macos-27
+          retention-days: 5
+          if-no-files-found: warn
+          path: |
+            UniXNU/out/**/logs/*.log
+            UniXNU/out/**/package.log
+            UniXNU/out/**/package/Build/**/*.log
+            UniXNU/out/**/tree/build/xnu/*.log
