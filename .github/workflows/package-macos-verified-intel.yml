@@ -72,6 +72,14 @@ jobs:
           sparse-checkout: scripts
           persist-credentials: false
 
+      # Touch reliability: bounded 10 ms IRQ wait + TDDI stall watchdog that reloads the
+      # touch firmware when the awake controller's THP frame counter freezes for 1.5 s.
+      - name: touch watchdog patch
+        run: |
+          set -euo pipefail
+          git -C device apply --verbose "$GITHUB_WORKSPACE/build-repo/scripts/touch-watchdog.patch"
+          git -C device diff --stat
+
       - name: tools (Intel - conda-forge toolchain, no brew source builds)
         run: |
           set -euo pipefail
