@@ -566,7 +566,15 @@ jobs:
           for d in device/drivers/*/; do
             if [ -x "$d/tools/fetch-sources.sh" ]; then
               echo "== fetch sources: $d"
-              ( cd "$d" && ./tools/fetch-sources.sh )
+              ok=0
+              for attempt in 1 2 3; do
+                if ( cd "$d" && ./tools/fetch-sources.sh ); then ok=1; break; fi
+                if [ "$attempt" = 3 ]; then break; fi
+                echo "fetch failed for $d (attempt $attempt); cleaning linux clone and retrying..."
+                rm -rf "$d/deps/linux"
+                sleep 15
+              done
+              if [ "$ok" != 1 ]; then echo "fetch sources failed: $d"; exit 1; fi
             fi
           done
           du -sh device/drivers/*/deps 2>/dev/null || true
