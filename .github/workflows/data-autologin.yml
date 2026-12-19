@@ -1,0 +1,303 @@
+name: data-seed-auto-login
+
+# Takes the published macOS Data seed (data.dbr), adds autoLoginUser to
+# /Library/Preferences/com.apple.loginwindow.plist and /private/etc/kcpassword
+# for one account, repacks the seed and publishes data-autologin.dbr as a release asset.
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag holding the current data.dbr"
+        type: string
+        default: "sheng-macos-27.3-r14"
+      user:
+        description: "account name:password to log in automatically"
+        type: string
+        default: "unixnu:unixnu"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: data-seed-auto-login
+  cancel-in-progress: false
+
+jobs:
+  seed:
+    runs-on: macos-26-intel
+    timeout-minutes: 60
+    steps:
+      - name: Download the published seed
+        run: |
+          set -euo pipefail
+          mkdir -p work
+          curl -fsSL -o work/data.dbr "https://github.com/${{ github.repository }}/releases/download/${{ inputs.tag }}/data.dbr"
+          ls -la work/data.dbr
+          shasum -a 256 work/data.dbr
+
+      - name: Add auto-login and repack
+        env:
+          SEED_USER: ${{ inputs.user }}
+        run: |
+          set -euo pipefail
+          cat > work/packed_ramdisk.py <<'PY'
+          #!/usr/bin/env python3
+          """Lossless zero-page packing for the DarwinBoot DBRDISK1 input format."""
+          import argparse
+          import hashlib
+          from pathlib import Path
+          import struct
+
+          PAGE = 4096
+          MAX_INPUT = 256 * 1024**2
+          MAX_LOGICAL = 1024**4
+          ZERO = bytes(1024**2)
+
+
+          def regions(blob):
+              if len(blob) < 32 or len(blob) > MAX_INPUT:
+                  raise ValueError('Packed input size out of bounds')
+              magic, version, page, logical, count = struct.unpack_from('<8sIIQQ', blob)
+              if (magic != b'DBRDISK1' or version != 1 or page != PAGE or
+                      not 0 < logical <= MAX_LOGICAL or logical % PAGE or
+                      count > 65536 or count > (len(blob) - 32) // 16):
+                  raise ValueError('Invalid packed RAM disk header')
+              cursor = 32 + 16 * count
+              end = 0
+              result = []
+              for index in range(count):
+                  offset, length = struct.unpack_from('<QQ', blob, 32 + 16 * index)
+                  if (not length or (offset | length) % PAGE or offset < end or
+                          offset > logical or length > logical - offset or length > len(blob) - cursor):
+                      raise ValueError('Invalid packed RAM disk extent')
+                  result.append((offset, memoryview(blob)[cursor:cursor + length]))
+                  end = offset + length
+                  cursor += length
+              if cursor != len(blob):
+                  raise ValueError('Trailing packed RAM disk bytes')
+              return logical, result
+
+
+          PLAIN_HASH_LIMIT = 2 * 1024**3
+
+
+          def logical_hash(logical, extents):
+              if logical > PLAIN_HASH_LIMIT:
+                  return seed_identity(logical, extents)
+              digest = hashlib.sha256()
+              end = 0
+              for offset, data in [*extents, (logical, b'')]:
+                  while end < offset:
+                      count = min(len(ZERO), offset - end)
+                      digest.update(memoryview(ZERO)[:count])
+                      end += count
+                  digest.update(data)
+                  end += len(data)
+              return digest.hexdigest()
+
+
+          def seed_identity(logical, extents):
+              """Identity of a disk above 2 GiB, as the native block driver computes it (drivers/RamBlock/SeedDisk.h seedIdentity): the size and
+              the nonzero pages with their indexes, so hashing a mostly empty disk of hundreds of GiB takes no longer than its content."""
+              digest = hashlib.sha256()
+              digest.update(b'SHNGSEED2' + struct.pack('<Q', logical))
+              for offset, data in extents:
+                  for at in range(0, len(data), PAGE):
+                      page = bytes(data[at:at + PAGE])
+                      if any(page):
+                          digest.update(struct.pack('<Q', (offset + at) // PAGE) + page)
+              return digest.hexdigest()
+
+
+          def inspect(path):
+              size = path.stat().st_size
+              if not 0 < size <= MAX_INPUT:
+                  raise ValueError('Encoded RAM disk exceeds 256 MiB input bound')
+              blob = path.read_bytes()
+              encoded_hash = hashlib.sha256(blob).hexdigest()
+              if blob[:8] == b'DBRDISK1':
+                  logical, extents = regions(blob)
+                  header = bytes(PAGE)
+                  if extents and extents[0][0] == 0:
+                      header = bytes(extents[0][1][:PAGE])
+                  return dict(bytes=logical, sha256=logical_hash(logical, extents),
+                              encoded_bytes=size, encoded_sha256=encoded_hash, packed=True), header
+              if size % PAGE:
+                  raise ValueError('Raw RAM disk must be page aligned')
+              return dict(bytes=size, sha256=encoded_hash, packed=False), blob[:PAGE]
+
+
+          def data_ranges(stream, logical):
+              """(start, end) of the regions of the file that hold data, skipping holes (a sparse raw image of a large disk is mostly holes)."""
+              import os
+              fd = stream.fileno()
+              position = 0
+              while position < logical:
+                  try:
+                      start = os.lseek(fd, position, os.SEEK_DATA)
+                  except OSError:
+                      return
+                  end = min(os.lseek(fd, start, os.SEEK_HOLE), logical)
+                  yield start, end
+                  position = end
+
+
+          def pack(source, destination):
+              logical = source.stat().st_size
+              if not 0 < logical <= MAX_LOGICAL or logical % PAGE:
+                  raise ValueError('Raw input must be page aligned and at most 1 TiB')
+              extents = []
+              digest = hashlib.sha256()
+              total = 32
+              large = logical > PLAIN_HASH_LIMIT
+              with source.open('rb') as stream:
+                  # Above 2 GiB only the data regions are read; the identity (seed_identity) is computed from the result below.
+                  def chunk_bases():
+                      for start, end in data_ranges(stream, logical):
+                          first = (start // len(ZERO)) * len(ZERO)
+                          for chunk_start in range(first, end, len(ZERO)):
+                              yield chunk_start
+                  bases = chunk_bases() if large else range(0, logical, len(ZERO))
+                  last = -1
+                  for base in bases:
+                      if base <= last:
+                          continue
+                      last = base
+                      stream.seek(base)
+                      chunk = stream.read(min(len(ZERO), logical - base))
+                      if len(chunk) != min(len(ZERO), logical - base):
+                          raise ValueError('Raw input changed during packing')
+                      if not large:
+                          digest.update(chunk)
+                      for at in range(0, len(chunk), PAGE):
+                          page = chunk[at:at + PAGE]
+                          if not any(page):
+                              continue
+                          offset = base + at
+                          if extents and extents[-1][0] + len(extents[-1][1]) == offset:
+                              extents[-1][1].extend(page)
+                          else:
+                              extents.append((offset, bytearray(page)))
+                              total += 16
+                          total += PAGE
+                          if total > MAX_INPUT or len(extents) > 65536:
+                              raise ValueError('Nonzero input exceeds packed format bound')
+              with destination.open('xb') as output:
+                  output.write(struct.pack('<8sIIQQ', b'DBRDISK1', 1, PAGE, logical, len(extents)))
+                  for offset, data in extents:
+                      output.write(struct.pack('<QQ', offset, len(data)))
+                  for _, data in extents:
+                      output.write(data)
+              metadata, _ = inspect(destination)
+              if not large and metadata['sha256'] != digest.hexdigest():
+                  raise ValueError('Packed reconstruction differs from complete raw input hash')
+              return metadata
+          PY
+          cat > work/patch_seed.py <<'PY'
+          import os, plistlib, subprocess, sys, time
+          from pathlib import Path
+          sys.path.insert(0, str(Path('work').resolve()))
+          import packed_ramdisk
+
+          def main():
+              user = os.environ.get('SEED_USER', 'unixnu:unixnu')
+              name, _, password = user.partition(':')
+              assert name and password, 'SEED_USER must be name:password'
+              key = bytes.fromhex('7d895223d2bcddeaa3b91f')
+
+              def kcpassword(pw):
+                  data = pw.encode() + b'\0'
+                  data += bytes(-len(data) % 12)
+                  return bytes(b ^ key[i % len(key)] for i, b in enumerate(data))
+
+              src = Path('work/data.dbr')
+              blob = src.read_bytes()
+              logical, extents = packed_ramdisk.regions(blob)
+              print('seed logical bytes', logical, 'extents', len(extents), flush=True)
+
+              raw = Path('work/seed.cdr').resolve()
+              with raw.open('wb') as f:
+                  f.truncate(logical)
+                  for off, data in extents:
+                      f.seek(off)
+                      f.write(data)
+              print('raw size', raw.stat().st_size, flush=True)
+
+              attach = subprocess.run(['hdiutil', 'attach', '-plist', '-nobrowse', '-owners', 'on',
+                                       '-imagekey', 'diskimage-class=CRawDiskImage', str(raw)],
+                                      check=True, capture_output=True)
+              info = plistlib.loads(attach.stdout)
+              Path('work/attach.plist').write_bytes(attach.stdout)
+              ents = info.get('system-entities', [])
+              mounts = [e['mount-point'] for e in ents if e.get('mount-point')]
+              print('mounts', mounts, flush=True)
+              dev = ents[0]['dev-entry']
+              if not mounts:
+                  raise SystemExit('attached but not mounted')
+              mount = Path(mounts[0])
+              try:
+                  for rel in ('Library/Preferences', 'private/etc', 'private/var/db/.AppleSetupDone', 'Users/' + name):
+                      p = mount / rel
+                      print(' exist', rel, p.exists(), flush=True)
+                  prefs_path = mount / 'Library/Preferences/com.apple.loginwindow.plist'
+                  prefs = plistlib.loads(prefs_path.read_bytes()) if prefs_path.is_file() else {}
+                  prefs['autoLoginUser'] = name
+                  prefs_path.parent.mkdir(parents=True, exist_ok=True)
+                  prefs_path.write_bytes(plistlib.dumps(prefs, fmt=plistlib.FMT_BINARY))
+                  os.chown(prefs_path, 0, 0)
+                  prefs_path.chmod(0o644)
+                  kc = mount / 'private/etc/kcpassword'
+                  kc.parent.mkdir(parents=True, exist_ok=True)
+                  kc.write_bytes(kcpassword(password))
+                  os.chown(kc, 0, 0)
+                  kc.chmod(0o600)
+                  print('loginwindow prefs:', prefs, flush=True)
+                  print('kcpassword bytes:', len(kcpassword(password)), flush=True)
+                  for rel in ('.fseventsd', '.Spotlight-V100'):
+                      p = mount / rel
+                      if rel == '.fseventsd' and p.is_dir():
+                          try:
+                              (p / 'no_log').touch()
+                          except OSError:
+                              pass
+                      for attempt in range(10):
+                          if subprocess.run(['rm', '-rf', str(p)]).returncode == 0 and not p.exists():
+                              break
+                          time.sleep(1)
+                      if p.exists():
+                          raise SystemExit('cannot remove ' + str(p))
+              finally:
+                  r = subprocess.run(['hdiutil', 'detach', dev], capture_output=True, text=True)
+                  print('detach rc', r.returncode, r.stdout.strip(), r.stderr.strip(), flush=True)
+                  if r.returncode:
+                      subprocess.run(['diskutil', 'unmount', 'force', dev], check=False)
+                      r2 = subprocess.run(['hdiutil', 'detach', '-force', dev], capture_output=True, text=True)
+                      print('detach -force rc', r2.returncode, r2.stdout.strip(), r2.stderr.strip(), flush=True)
+                      if r2.returncode:
+                          raise SystemExit('detach failed')
+
+              out = Path('work/data-autologin.dbr')
+              if out.exists():
+                  out.unlink()
+              meta = packed_ramdisk.pack(raw, out)
+              print('packed', meta, 'bytes', out.stat().st_size, flush=True)
+
+          main()
+          PY
+          PYTHON="$(command -v python3 || echo /usr/bin/python3)"
+          sudo -E "$PYTHON" work/patch_seed.py
+          ls -la work/data-autologin.dbr
+          shasum -a 256 work/data-autologin.dbr
+
+      - name: Publish as release asset
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release upload "${{ inputs.tag }}" work/data-autologin.dbr --clobber --repo "${{ github.repository }}"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: data-autologin
+          path: work/data-autologin.dbr
