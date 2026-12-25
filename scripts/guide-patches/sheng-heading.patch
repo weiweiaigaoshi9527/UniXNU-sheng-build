@@ -1,0 +1,13 @@
+diff --git a/scripts/xnu-panic-screen.c b/scripts/xnu-panic-screen.c
+index c09bfa4..c0e6fa5 100644
+--- a/scripts/xnu-panic-screen.c
++++ b/scripts/xnu-panic-screen.c
+@@ -267,7 +267,7 @@ __attribute__((noreturn, used, section(".text.b_main"))) void panic_screen_main
+    * move up the stack. */
+   {
+     const u64 *fp = (const u64 *)__builtin_frame_address (0);
+-    text (&g, "\nframes");
++    put (&g, '\n');  /* Compact frame heading for sheng macOS. */
+     for (unsigned i = 0; i < 24; i++) {
+       const u64 at = (u64)fp;
+       if (at < 0xfffffff000000000UL || (at & 15)) break;
