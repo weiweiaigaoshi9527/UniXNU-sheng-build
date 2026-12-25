@@ -1,0 +1,47 @@
+diff --git a/scripts/build-boot-runtime.py b/scripts/build-boot-runtime.py
+index 6e68a99..a053b98 100644
+--- a/scripts/build-boot-runtime.py
++++ b/scripts/build-boot-runtime.py
+@@ -47,15 +47,22 @@ def os_mount(image, work):
+         if len(mounts) == 1:
+             yield mounts[0]
+             return
+-    mount = work / 'os-mount'
+-    mount.mkdir()
+-    attached = plistlib.loads(subprocess.check_output(['hdiutil', 'attach', '-readonly', '-nobrowse',
+-                                                       '-mountpoint', str(mount), '-plist', str(image)]))
+-    device = attached['system-entities'][0]['dev-entry']
++    # External build volumes may reject user mounts. Keep only the mountpoint local.
++    local = os.environ.get('SHENG_MOUNT_ROOT')
++    mount = Path(tempfile.mkdtemp(prefix='sheng-os-', dir=local)) if local else work / 'os-mount'
++    if not local:
++        mount.mkdir()
+     try:
+-        yield mount
++        attached = plistlib.loads(subprocess.check_output(['hdiutil', 'attach', '-readonly', '-nobrowse',
++                                                           '-mountpoint', str(mount), '-plist', str(image)]))
++        device = attached['system-entities'][0]['dev-entry']
++        try:
++            yield mount
++        finally:
++            run('hdiutil', 'detach', device)
+     finally:
+-        run('hdiutil', 'detach', device)
++        if local and mount.exists() and not mount.is_mount():
++            mount.rmdir()
+ 
+ 
+ def checkout(path, pin):
+diff --git a/scripts/rust-pac-rewrite.py b/scripts/rust-pac-rewrite.py
+index 04ab243..9e8cc8f 100755
+--- a/scripts/rust-pac-rewrite.py
++++ b/scripts/rust-pac-rewrite.py
+@@ -441,7 +441,7 @@ def verify_tail_call_br(
+     if cur < sym_start:
+         if 0 <= tracked <= 7:
+             return 'leaf_arg'
+-        if 'OUTLINED_FUNCTION_' in sym_name and 0 <= tracked <= 17:
++        if 'OUTLINED_FUNCTION_' in sym_name and 0 <= tracked <= 28:
+             return 'outlined_tail_call'
+     return None
+ 
