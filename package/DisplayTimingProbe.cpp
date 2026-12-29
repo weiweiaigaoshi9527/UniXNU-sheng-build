@@ -32,7 +32,7 @@ extern "C" {volatile uint32_t native_dpu_more[40];}
 namespace {
 constexpr uint64_t kMdp = 0xae01000, kMdpBytes = 0x8f000;
 constexpr uint32_t kIntf[2] = {0x35000, 0x36000};
-constexpr uint32_t kTimingEnable = 0x6c, kConfig = 0x04, kCountEnable = 0xa8, kFrameCount = 0xac, kLineCount = 0xb0,
+constexpr uint32_t kTimingEnable = 0x00, kConfig = 0x04, kCountEnable = 0xa8, kFrameCount = 0xac, kLineCount = 0xb0,
                    kVsyncPeriod = 0x0c, kStatus = 0x26c, kHsyncControl = 0x08;
 constexpr uint32_t kPipes[10] = {0x4000, 0x6000, 0x8000, 0xa000, 0x24000, 0x26000, 0x28000, 0x2a000, 0x2c000, 0x2e000};
 constexpr uint32_t kSrcSize = 0x00, kSrc0 = 0x14, kStride0 = 0x24, kFormat = 0x30;
@@ -74,11 +74,14 @@ void dpuThread(void *, wait_result_t) {
     thread_set_thread_name(current_thread(), "dpu");
     // After the render server has taken the display (the first desktop frame comes at about two minutes).
     IOSleep(150000);
-    IODeviceMemory *memory = IODeviceMemory::withRange(kMdp, kMdpBytes);
+    const uint64_t pageMask = uint64_t(PAGE_SIZE) - 1u;
+    const uint64_t offset = kMdp & pageMask;
+    const uint64_t span = (kMdpBytes + offset + pageMask) & ~pageMask;
+    IODeviceMemory *memory = IODeviceMemory::withRange(kMdp - offset, span);
     IOMemoryMap *map = memory ? memory->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
     if (memory) memory->release();
     if (!map) {native_dpu_stats[0] = uint32_t(-1); return;}
-    volatile uint32_t *mdp = reinterpret_cast<volatile uint32_t *>(map->getVirtualAddress());
+    volatile uint32_t *mdp = reinterpret_cast<volatile uint32_t *>(map->getVirtualAddress() + offset);
     auto rd = [&](uint32_t offset) {return mdp[offset / 4];};
     native_dpu_stats[0] = 1;
     native_dpu_stats[1] = rd(0);

@@ -2,10 +2,13 @@ diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
 index 87ca424..2156540 100644
 --- a/bsd/kern/bsd_init.c
 +++ b/bsd/kern/bsd_init.c
-@@ -800,6 +800,16 @@ bsd_init(void)
+@@ -800,6 +800,23 @@ bsd_init(void)
  		native_source_storage_start();
  #if DEVELOPMENT || DEBUG
++	extern void boot_log_checkpoint(const char *) __attribute__((weak_import));
++	if (&boot_log_checkpoint) boot_log_checkpoint("bsd-apfs-load");
  	native_apfs_load_probe();
++	if (&boot_log_checkpoint) boot_log_checkpoint("bsd-apfs-ready");
 +	{
 +		/* With log=1, let the UFS log writer start first, so a failure in the display path below is logged. */
 +		extern volatile uint32_t boot_log_rounds __attribute__((weak_import));
@@ -16,8 +19,12 @@ index 87ca424..2156540 100644
 +			}
 +		}
 +	}
++	if (&boot_log_checkpoint) boot_log_checkpoint("bsd-mobile-graphics-load");
  	native_mobile_graphics_load_probe();
++	if (&boot_log_checkpoint) boot_log_checkpoint("bsd-mobile-graphics-ready");
++	if (&boot_log_checkpoint) boot_log_checkpoint("bsd-iogpu-load");
  	native_iogpu_load_probe();
++	if (&boot_log_checkpoint) boot_log_checkpoint("bsd-iogpu-ready");
  #if defined(XNU_ADRENO_FIRMWARE_PROBE) && XNU_ADRENO_FIRMWARE_PROBE
 diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 index a4f494d..52c1448 100644
@@ -80,10 +87,10 @@ index a4f494d..52c1448 100644
  				goto bad;
  			}
  
-@@ -8141,6 +8182,8 @@ volatile int native_gpu_addon3_stage = 0;
+@@ -8139,6 +8180,8 @@ volatile int native_gpu_addon2_stage = 0;
+ volatile int native_gpu_addon2_status = -1;
+ volatile int native_gpu_addon3_stage = 0;
  volatile int native_gpu_addon3_status = -1;
- volatile int native_gpu_addon4_stage = 0;
- volatile int native_gpu_addon4_status = -1;
 +volatile int native_gpu_addon5_stage = 0;
 +volatile int native_gpu_addon5_status = -1;
  static void
@@ -272,9 +279,9 @@ index a4f494d..52c1448 100644
 +	    "7570.iPadOS_17_Floating-1032w-1376h@2x~ipad.ca/assets/Red Light.HEIC",
 +	    "/Library/Wallpaper/Collections/iPadOS_17~ipad.wallpaperCollection/Wallpapers/7570.iPadOS_17-1032w-1376h@2x~ipad.wallpaper/"
 +	    "7570.iPadOS_17_Floating-1032w-1376h@2x~ipad.ca/Red-Light.png", &native_gpu_addon5_stage, &native_gpu_addon5_status);
- 	/* The board's audio server plug-in next to the system's (the audio server loads every driver bundle in this directory). */
- 	static const char audio_source[] = "/private/var/ngpu/audio", audio_point[] = "/System/Library/Audio/Plug-Ins/HAL";
- 	native_gpu_addon_mount(p, scratch, 0xa00, audio_source, sizeof(audio_source), audio_point, sizeof(audio_point),
+ 	native_cryptex_os_view(p, scratch);
+ 	native_gestalt_cache_drop(p, scratch);
+ 	native_ls_store_drop(p, scratch);
 @@ -8913,6 +9007,26 @@ native_staged_apps_prepare(proc_t p, user_addr_t scratch, mount_t data_mount)
  	vnode_put(vp);
  }
@@ -1540,17 +1547,21 @@ index 1111ccf..069db94 100644
  static void
  stack_init(void)
  {
-@@ -173,8 +180,14 @@ stack_init(void)
+@@ -173,8 +180,18 @@ stack_init(void)
  		    (void *) kernel_stack_size, PAGE_SIZE);
  	}
  
 -	stack_addr_mask = roundup_pow2(kernel_stack_size) - 1;
++#if !__ARM_16K_PG__
 +	/*
 +	 * Align the whole allocation (two guard pages below the stack, one above) rather than the stack size alone:
 +	 * with 4 KiB pages the stack then starts at least 8 KiB above an aligned address, so sp & stack_addr_mask
 +	 * never comes near zero inside a stack (see unixnu_kernel_stack_shift).
 +	 */
 +	stack_addr_mask = roundup_pow2(kernel_stack_size + ptoa(3)) - 1;
++#else
++	stack_addr_mask = roundup_pow2(kernel_stack_size) - 1;
++#endif
  	kernel_stack_mask = ~stack_addr_mask;
 +	unixnu_kernel_stack_shift = (uint32_t)__builtin_ctzl(stack_addr_mask + 1);
  }

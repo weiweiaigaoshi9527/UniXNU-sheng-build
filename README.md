@@ -1,111 +1,151 @@
 # UniXNU sheng
 
-Device support for Xiaomi Pad 6S Pro 12.4, codename `sheng`, with Qualcomm
-SM8550. The device profile selects
-[UniXNU-sm8550-common](https://github.com/UniXNU/UniXNU-sm8550-common). One
-branch builds every OS profile; `--os 17|26|27` picks the target (the 27
-profile is the one under active maintenance).
+[中文](README.zh-CN.md)
 
-## Structure
+Part of [UniXNU](https://github.com/UniXNU/UniXNU). Xiaomi Pad 6S Pro 12.4 (`sheng`, SM8550), based on [UniXNU-sm8550-common](https://github.com/UniXNU/UniXNU-sm8550-common).
 
-| Path | Contents |
-| --- | --- |
-| `porting.toml` | Subsystem inputs, findings, evidence and completion criteria |
-| `board.toml` | Device configuration and component selection |
-| `feeds.toml` | Pinned SoC source |
-| `configs/sheng_defconfig` | Device kernel settings |
-| `dts/sheng.dts` | Memory, CPU selection, and peripheral configuration |
-| `patches/xnu/series` | Board patches |
-| `proprietary-files.txt` | Firmware input paths |
-| `package/` | Device policy, display, input, and diagnostics |
-| `scripts/` | Device build and inspection tools |
+Target: **macOS 27.3 (`26C5035r`)** (16K CPU / 4K GPU hybrid, `NativeMetal`).
+iPadOS (`27` / `26` / `17`) is unmaintained and untested recently.
 
-`Adreno740` and `AdrenoMetal` provide the GPU implementation. Shared GMU,
-command database, and GPU SMMU operations are in the SoC repository's
-`Sm8550Platform` kit. sheng supplies GPU votes, signed ZAP firmware,
-reserved memory, and display integration. GPU initialization uses the
-staged platform build. The hardware DTS contains GPU resources; the ADT
-exports nodes with `unixnu,adt-name`.
+## Status (macOS 27.3)
 
-`ShengUfs` includes the device's storage and persistence policy.
-`ShengHidInput` and `ShengNovatekTouch` provide the input integration.
-`QcomGeniSpi` provides the shared SPI controller interface.
-`Ath12kWifi` supplies the Wi-Fi stack through board PCIe, MSI, DMA,
-and network interfaces. The payload volume is 208 MiB. The device selects
-sRGB display properties and a 120 Hz display timing request.
+| Feature | Status | Details |
+| --- | --- | --- |
+| CPU | ✅ Working | SM8550 8-core, 16K/4K hybrid, Edge, DVFS, DDR BCM, thermal |
+| GPU | ✅ Working | Adreno 740 (`NativeMetal`), DCVS, LLCC |
+| Internal Display | ✅ Working | 120 Hz dual-DSI, DPU 9.0 4-layer scanout, UBWC 4.0, HW VSync, backlight |
+| External Display | ✅ Working | USB-C DP Alt-Mode, DPU 9.0 UBWC 4.0, HW VSync, hotplug |
+| Video Decode | ✅ Working | `QcomIris` + VideoToolbox HW decode (H.264 / HEVC / VP9 / AV1) |
+| Storage | ✅ Working | Native UFS root, persistent APFS Data |
+| Touch | ✅ Working | Novatek SPI touch, palm rejection, wake recovery |
+| Keyboard & Input | ✅ Working | Pogo cover, trackpad, backlight, lid Hall, USB/BT keyboards & mice |
+| USB-C & OTG | ✅ Working | DWC3 Device + xHCI Host/OTG (drives, docks, hubs), UCSI, PS5169 |
+| Wi-Fi & Net | ✅ Working | WCN7850 2.4/5 GHz, AWDL, USB Ethernet |
+| AirDrop | ✅ Working | Everyone only |
+| Bluetooth | ✅ Working | WCN7850 HCI, audio & HID |
+| Audio & Mic | ✅ Working | 8-speaker Dolby/CS35L43 HAL, 4-mic SoundWire |
+| Battery & Charge | ✅ Working | Dual-gauge, PD/MiPPS, official thermal & bypass, pogo coordination |
+| Sleep & Wake | ✅ Working | Display standby, lid/power-button sleep & wake, core PSCI wait |
+| Ambient Light | ✅ Working | QMI/SNS ALS auto-brightness |
+| Touch ID | ✅ Working | Native Touch ID (FPC1020 + `NativeTouchID` / `sheng-biometricd`, auto TA extraction) |
+| Buttons & LED | ✅ Working | Power/volume keys, status LED |
+| Camera | ✅ Working | Virtual UVC 1.1 (`QcomCamera` via `cam=1`) |
+| Apple Services | ✅ Working | Apple ID / iCloud, Mac App Store, AirPlay, Apple Music |
 
-## Development record
+### Checking internal display layers
 
-Maintain [porting.toml](porting.toml) with every subsystem change. It records
-hardware, configuration, procedures, findings, evidence and completion criteria.
-The [device page](https://unixnu.com/devices/sheng) renders this record.
-Maintainers and agents follow the [same guide](https://unixnu.com/porting/records).
-The required `Porting record` CI check validates structure, component coverage
-and updates to findings or evidence for changed code.
+On macOS 27.3 (`26C5035r`), take two snapshots with
+`sysctl -n kern.unixnu_disp_diag` during native video playback on the internal
+panel. Compare the `[dpu9 layers]` **latched** counters for 0 through 4 layers.
+Four layers are enabled by default (dedicated cursor in slot 3). The compositor can combine several windows into one surface.
 
-This repository owns the ShengUfs, ShengHidInput, ShengNovatekTouch and
-ShengPreflight submodules. Shared components come from the selected profiles
-and UniXNU catalog. Read the [UFS guide](https://unixnu.com/porting/ufs) before
-changing storage resources or policy.
+The `[dpu9 motion]` row counts successful submissions. `flip` updates addresses,
+`cursor` moves a pointer, `combined` moves the dedicated cursor and switches
+desktop buffers in one flush, `video` moves a video plane, and `full` programs
+the entire route. `split_crop` and `fallback` are subsets. A submission can
+still be waiting for the panel. Check the latched counters separately.
 
-## Build
+The `[dpu9 video]` row counts video submissions and transitions off video.
+After a flush, `done` requires the CTL bits to clear and both DSI links to
+advance. `wait_left` and `wait_right` count submissions that waited on one
+link. `catchup` counts cases where the slower link caught up while its peer
+stayed still. Check `superseded` when a stop replaces a pending flush.
 
-One command from this repository builds everything: dependencies, preflight,
-patches, kernel, package, firmware, payload, boot image and the manifest.
+The sheng builder stages its own frontend for the pinned GopFramebuffer
+`9c23b508` on `26C5035r`. It verifies the two source files before patching
+build copies. When updating the pin, review the patch and both sets of
+hashes in `scripts/sheng_dpu9_frontend.py`. The iPadOS build keeps the
+shared frontend. Use `dpu-layers=1` for a single-layer comparison.
+
+**Device retest pending.** With screen capture and mirroring off, play two
+distinct native videos side by side, then in picture-in-picture, and move the
+pointer. Compare the counters over each interval.
+
+- `[planes in]` shows which slots received new surfaces and how many YUV
+  requests were accepted. An unchanged YUV count can mean the application
+  or compositor already combined the videos.
+- `[planes out] desktop_pair_cursor` increases only on a confirmed frame
+  with a panel-sized RGB layer, two distinct video backings and a small top
+  RGB plane on slot 3. `active=f yuv=6` is one possible layout. These masks
+  describe the last confirmed frame.
+- `[video store]` counts fenced CPU writeback for updated NV12 and P010
+  planes. Check for increases in `fail` or `stale` and watch `max_us` on
+  high-resolution video.
+
+On sheng, save a sample before and after each scene. Keep these files
+private. The first line contains a boot identifier.
 
 ```sh
-UNIXNU_UNIQUE_CHIP_ID=<8 hex digits> scripts/package.sh --os 27 --uefi ../uefi-sheng
+(sysctl kern.bootsessionuuid && sysctl -n kern.unixnu_disp_diag) > before.txt
+# Exercise the scene, then run the second capture.
+(sysctl kern.bootsessionuuid && sysctl -n kern.unixnu_disp_diag) > after.txt
 ```
 
-- The firmware inputs come from the official fastboot archive pinned in
-  `board.toml` `[firmware.image]`: the preflight downloads it with concurrent
-  HTTP ranges, keeps only the porting inputs, deletes the archive and
-  generates the `Binaries/sheng` modules the firmware volume builds from.
-  Extracted firmware lives in no repository.
-- `UNIXNU_UNIQUE_CHIP_ID` is the platform seed of the device, 8 hex digits.
-  It is baked into the images and stays out of every repository.
-- The kernelcache, trust caches and OS volumes come from the IPSW the OS
-  profile pins; the generated GPU headers come from the pinned sources the
-  kernel archives fetch.
-- Outputs land under `out/sheng/<profile>/<config>/` of the UniXNU checkout:
-  `boot/boot.img`, `payload/payload.img`, `kernel/kernel.macho` and
-  `package.manifest.json`.
-- `--check` stops after deps, preflight and patches; `--no-deps` skips
-  fetching on a machine whose sources are already pinned.
+On the host, run `python3 scripts/read-dpu9-frames.py before.txt after.txt`.
+Exit 0 requires increases in `latched4`, `four_dual` and `desktop_pair_cursor`.
+Exit 1 means the interval did not establish that combination. Exit 2 means
+the samples cannot be compared. Check `store_fail`, `stale` and the visible
+picture even when the counters confirm the layer combination.
 
-See the [packaging script](https://unixnu.com/porting/packaging) page for the
-fixed steps, the board.toml keys and the verification the run performs.
+Run the host checks from this repository with the pinned companion
+checkouts in sibling directories. Pass `--gop` and `--kit` to the frontend
+check for other checkout locations.
 
-## Build on GitHub
+```sh
+python3 scripts/check-sheng-dpu9-frontend-host.py
+python3 scripts/check-dpu9-planar-host.py
+python3 scripts/check-plane-diag-host.py
+python3 scripts/check-dpu9-video-diag-host.py
+python3 scripts/check-vmm-hide-policy-host.py
+python3 scripts/check-sheng-dp-host.py
+```
 
-`.github/workflows/package.yml` runs the same script on a macOS runner and
-offers the images as the run's artifacts.
+## Setup, CI Build, and Flashing
 
-1. Fork this repository and set its `UNIXNU_UNIQUE_CHIP_ID` secret to the
-   platform seed of the device.
-2. Actions, package, Run workflow, pick the OS profile.
-3. Download the run's artifacts, then delete the run. The images serve the one
-   device whose seed they bake; they are not kept.
+### 1. Fork and Select Release
 
-The run installs and asserts its own tools; nothing else is needed on the
-runner.
+Fork [UniXNU/UniXNU-sheng](https://github.com/UniXNU/UniXNU-sheng). Run CI from the latest Release tag or `main`.
 
-## Documentation
+> **Note**: [configs/companion-pins.toml](configs/companion-pins.toml) pins `UniXNU`, `NativeMetal`, and `uefi-sheng` automatically, so leave `unixnu_ref` and `nativemetal_ref` empty.
 
-The documentation site is maintained in UniXNU:
+### 2. Account, Seed, and Data Size
 
-- [sheng device guide](https://unixnu.com/devices/sheng)
-- [Building](https://unixnu.com/building)
-- [Device repository specification](https://unixnu.com/porting/device-repository)
-- [Device-tree specification](https://unixnu.com/porting/device-tree)
-- [Component catalog](https://unixnu.com/reference/components)
-- [Migration](https://unixnu.com/porting/migration)
+- **Username / Password**: Default admin is `unixnu` (auto-login, OOBE skipped). Set GitHub Secret `UNIXNU_LAB_PASSWORD` (defaults to `password`; change after login). Local builds accept `--user NAME:PASSWORD` in `make-macos-data-seed.py`.
+- **Seed (optional)**: Input `unique_chip_id` or Secret `UNIXNU_UNIQUE_CHIP_ID` (8 hex digits, default `00000001`). Fresh Data initialization (`aks-data-identity=2`) generates a unique AKS ID per device, while normal boots/upgrades default to `aks-data-identity=1` to preserve existing keychains and Apple ID logins; a custom seed also sets unique Wi-Fi/BT MACs.
+- **Data Size (`data_size_gib`)**: Default `210` GiB (`215` GiB on iPadOS 27). Set `data_size_gib` for dual-boot or partitions under 210 GiB (used when `init_data=true`).
 
-Report build results and device boot, storage, display, input, and GPU
-observations separately, with source revisions and commands.
+### 3. Optional Proprietary Files
 
-## GPU frame diagnostics
+- **Apple Music FairPlay (optional)**: Works via `MusicBridge` (EME) out of the box. For native FairPlay, extract `libCoreFP.so`, `libFPDIFor3P.so`, `libCoreADI.so`, `libCoreLSKD.so`, and `libstoreapi.so` from an `arm64-v8a` Android Apple Music APK to `/private/var/db/unixnu-corefp/lib/` on the tablet and reload `org.unixnu.corefp-helper`.
 
-`gpu-trace=1 diag-export=240` exports the latency capture at 240 seconds of boot-log time. It does not schedule a reboot. The capture holds the render server's frame trace, GPU submission and display arrival, large GPU allocations, CPU occupancy, render thread waits, faults, shared-region unnests and the touch report times. `scripts/read-sheng-log.py` extracts the files and runs the decoders; the `*.touch.*` outputs keep only the touch windows. See [GPU frame diagnostics](https://unixnu.com/porting/gpu-diagnostics).
+### 4. Official Apple IPSW and Root Image (First Install)
 
-On macOS, starting the Ethernet controller without the BSD wait and the display's hot plug binding follow [macOS-DroidVM](https://github.com/Droid-VM/macOS-DroidVM), the DroidVM port booted with UniXNU.
+1. Download Apple's `UniversalMac_27.3_26C5035r_Restore.ipsw` (URL in `UniXNU/profiles/os/macos-27.3-26C5035r/profile.toml`).
+2. Partition per the [dual-system guide](https://unixnu.com/porting/dual-system-partition) (or dedicate `userdata`).
+3. Check out `UniXNU` at the commit pinned in `configs/companion-pins.toml` and build `userdata-root.img`:
+
+```sh
+./unixnu build userdata -D ../UniXNU-sheng --os macos-27 --ipsw /path/to/UniversalMac_27.3_26C5035r_Restore.ipsw --dry-run
+./unixnu build userdata -D ../UniXNU-sheng --os macos-27 --ipsw /path/to/UniversalMac_27.3_26C5035r_Restore.ipsw
+```
+
+### 5. Run CI
+
+In your fork: **Actions -> `package` -> Run workflow**, pick the latest Release tag or `main`, leave `unixnu_ref` and `nativemetal_ref` empty (pinned automatically by `configs/companion-pins.toml`), and set `os=macos`, `page_size=16k`, `ram` (`8gb`/`12gb`/`16gb`/`all`), `init_data=true`, and `data_size_gib` if needed. Download `images-macos-16k-*` (and optionally back up `installation-seed-macos-16k`).
+
+### 6. Flash (Match RAM SKU)
+
+```sh
+# First install: flash root image
+fastboot flash userdata out/sheng/macos-27.3-26C5035r/sheng_macos/userdata/userdata-root.img
+fastboot reboot bootloader
+
+# Pick boot-8gb.img / boot-12gb.img / boot-16gb.img matching your RAM SKU
+fastboot boot boot-8gb.img
+# Or flash active slot (boot_a / boot_b)
+fastboot flash boot_a boot-8gb.img
+```
+
+## Record and License
+
+See [porting.toml](porting.toml) for subsystem records. Licensed under [BSD-2-Clause-Patent](LICENSE).

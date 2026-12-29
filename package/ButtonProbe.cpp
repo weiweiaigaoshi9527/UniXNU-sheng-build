@@ -13,9 +13,19 @@
 #include <IOKit/IODeviceMemory.h>
 #include <kern/thread.h>
 #include <pexpert/pexpert.h>
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+#include <IOKit/IOService.h>
+#include <IOKit/pwr_mgt/RootDomain.h>
+#endif
 extern "C" {
 #include "BootResetCore.h"
+#include "ShengSleep.h"
 }
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+extern "C" void native_aks_query_keybag_state(bool *, bool *, uint32_t *, uint32_t *) __attribute__((weak_import));
+extern "C" int native_aks_keybag_locked_fast(void) __attribute__((weak_import));
+extern volatile uint32_t native_legacy_panel_off __attribute__((weak_import));
+#endif
 
 extern "C" int armcpu_spi_attach(uint32_t, bool, void (*)(void *), void *, uint32_t *, uint64_t *) __attribute__((weak_import));
 // [0] stage (1 mapped, 2 configured, 3 armed, -9 masked after an interrupt storm, other negatives: the step that failed), [1] interrupts, [2] reports, [3] pressed mask,
@@ -39,6 +49,10 @@ int gPon = -1, gGpio = -1;
 uint32_t gApids;
 volatile uint32_t gEvents;
 void (*volatile gSink)(void *, uint32_t);
+// Set by sheng_buttons_sleep_check when the power key woke the system: the thread then reports neither that press nor its release.
+int gSwallowPower;
+// Set with it: the thread asks the power manager for user activity once, which makes the wake a full one (the press itself is not reported).
+int gWakeUserActive;
 void *volatile gSinkContext;
 
 bool mapWindow(Window &w, uint64_t base, uint64_t size) {
@@ -179,21 +193,118 @@ void buttonsThread(void *, wait_result_t) {
     thread_set_thread_name(current_thread(), "buttons");
     if (!setup()) return;
     uint32_t seen = gEvents, last = 0;
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+    // macOS loginwindow ignores a power button press shorter than its 350 ms debounce; hold a brief tap to 420 ms so a short press sleeps.
+    uint64_t powerHoldUntil = 0, powerHoldDelta = 0;
+    nanoseconds_to_absolutetime(420ull * NSEC_PER_MSEC, &powerHoldDelta);
+    // loginwindow disables hotkeys while the lock screen is up and ignores the power key event as a locked-screen poweroff.
+    // When the keybag is locked and the panel is still on, sleep on release directly; with the panel off keep the HID path so
+    // the power key wakes the display.
+    bool physicalPowerDown = false;
+    bool lockScreenPowerSleep = false;
+#endif
     for (;;) {
-        const uint32_t mask = pressed();
+        uint32_t mask = pressed();
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+        const bool physicalPower = (mask & kReportPower) != 0;
+        const bool physicalPowerPressed = physicalPower && !physicalPowerDown;
+        const bool physicalPowerReleased = !physicalPower && physicalPowerDown;
+        physicalPowerDown = physicalPower;
+        if (__atomic_exchange_n(&gWakeUserActive, 0, __ATOMIC_ACQ_REL)) {
+            if (IOPMrootDomain *root = IOService::getPMRootDomain()) root->requestUserActive(root, "sheng power key");
+        }
+#endif
+        int swallow = __atomic_load_n(&gSwallowPower, __ATOMIC_ACQUIRE);
+        if (swallow) {
+            if (!sheng_sleep_swallow(&swallow, (mask & kReportPower) != 0)) mask &= ~kReportPower;
+            __atomic_store_n(&gSwallowPower, swallow, __ATOMIC_RELEASE);
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+            powerHoldUntil = 0;
+            lockScreenPowerSleep = false;
+#endif
+        }
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+        if (!swallow) {
+            if (physicalPowerPressed) {
+                const bool panelOff = &native_legacy_panel_off &&
+                                      __atomic_load_n(&native_legacy_panel_off, __ATOMIC_ACQUIRE) != 0u;
+                if (!panelOff) {
+                    bool locked = false;
+                    if (&native_aks_keybag_locked_fast) locked = native_aks_keybag_locked_fast() != 0;
+                    else if (&native_aks_query_keybag_state) native_aks_query_keybag_state(nullptr, &locked, nullptr, nullptr);
+                    if (locked) lockScreenPowerSleep = true;
+                }
+            }
+            if (lockScreenPowerSleep) mask &= ~kReportPower;
+            if (physicalPowerReleased && lockScreenPowerSleep) {
+                lockScreenPowerSleep = false;
+                if (IOPMrootDomain *root = IOService::getPMRootDomain()) (void)root->sleepSystem();
+            }
+        }
+        const uint64_t nowAbs = mach_absolute_time();
+        if (!swallow && !lockScreenPowerSleep) {
+            if ((mask & kReportPower) && !(last & kReportPower)) {
+                powerHoldUntil = nowAbs + powerHoldDelta;
+            } else if (!(mask & kReportPower) && (last & kReportPower) && powerHoldUntil && nowAbs < powerHoldUntil) {
+                mask |= kReportPower;
+            } else if (!(mask & kReportPower) || nowAbs >= powerHoldUntil) {
+                if (!(mask & kReportPower)) powerHoldUntil = 0;
+            }
+        }
+#endif
         if (mask != last) {
             last = mask;
             native_buttons_stats[3] = (int32_t)mask;
             void (*sink)(void *, uint32_t) = __atomic_load_n(&gSink, __ATOMIC_ACQUIRE);
             if (sink) {sink(gSinkContext, mask); native_buttons_stats[2] = native_buttons_stats[2] + 1;}
         }
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+        if (powerHoldUntil && (last & kReportPower) && !physicalPower) {
+            assert_wait_deadline((event_t)&gEvents, THREAD_UNINT, powerHoldUntil);
+        } else {
+            assert_wait((event_t)&gEvents, THREAD_UNINT);
+        }
+#else
         assert_wait((event_t)&gEvents, THREAD_UNINT);
+#endif
         if (gEvents != seen) clear_wait(current_thread(), THREAD_AWAKENED);
         else thread_block(THREAD_CONTINUE_NULL);
         seen = gEvents;
     }
 }
 }  // namespace
+
+// Platform sleep (ShengSleep.cpp), on the boot core alone with interrupts masked: whether the power key was pressed, by its arbiter
+// status (latched, so a short press already over counts) or its real-time status. That press stays latched for buttonsIrq after the
+// wake, and the thread does not report it or its release. Every other status behind the line, the volume keys' included, is cleared
+// as buttonsIrq does, so that the line drops while the system sleeps on.
+extern "C" int sheng_buttons_sleep_check(void) {
+    if (native_buttons_stats[0] != 3 || gPon < 0) return 0;
+    int wake = 0;
+    for (uint32_t word = 0; word * 32 < gApids; ++word) {
+        uint32_t pending = gIntr.va[word];
+        while (pending) {
+            const int apid = (int)(word * 32 + __builtin_ctz(pending));
+            pending &= pending - 1;
+            if (apid != gPon && apid != gGpio) {
+                *apidReg(apid, kIrqClear) = 0xff;
+                native_buttons_stats[6] = native_buttons_stats[6] + 1;
+                continue;
+            }
+            const uint32_t status = *apidReg(apid, kIrqStatus);
+            uint8_t rt = 0;
+            if (apid == gPon && (br_read8(gObs.va, &gArb, gPon, kRtSts, &rt), sheng_sleep_power_wakes(rt, status))) {wake = 1; continue;}
+            *apidReg(apid, kIrqClear) = status;
+            if (status) br_write8(gChn.va, apid, kLatchedClr, (uint8_t)status);
+        }
+    }
+    __asm__ volatile("dsb sy" ::: "memory");
+    if (wake) {
+        __atomic_store_n(&gSwallowPower, 1, __ATOMIC_RELEASE);
+        __atomic_store_n(&gWakeUserActive, 1, __ATOMIC_RELEASE);
+    }
+    return wake;
+}
 
 extern "C" void native_buttons_set_sink(void (*sink)(void *, uint32_t), void *context) {
     gSinkContext = context;
