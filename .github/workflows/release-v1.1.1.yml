@@ -171,27 +171,46 @@ jobs:
             device/drivers/Ath12kWifi/deps
             device/.cache/firmware
 
-      - name: Install build tools
+      - name: Install build tools (Intel: conda-forge toolchain, no brew llvm source build)
         run: |
-          brew install dtc llvm lld cmake mtools ninja bison pkgconf rustup unifdef openssl@3 zstd blacktop/tap/ipsw glslang
-          LLVM_PREFIX=$(brew --prefix llvm)
-          LLD_PREFIX=$(brew --prefix lld)
-          BISON_PREFIX=$(brew --prefix bison)
-          # Keep Homebrew llvm OFF PATH so Xcode clang compiles XNU/macOS cleanly.
-          {
-            echo "$HOME/.cargo/bin"
-            echo "$BISON_PREFIX/bin"
-          } >> "$GITHUB_PATH"
+          set -euo pipefail
+          CONDA="$HOME/mamba"
+          mkdir -p "$CONDA"
+          curl -fsSL "https://micro.mamba.pm/api/micromamba/osx-64/latest" | tar -xj -C "$CONDA" bin/micromamba
+          export MAMBA_ROOT_PREFIX="$CONDA/root"
+          "$CONDA/bin/micromamba" create -y -p "$CONDA/env" -c conda-forge \
+            clang clangxx llvm-tools lld cmake ninja dtc bison pkgconf zstd glslang shaderc spirv-tools unifdef
+          llvm_prefix="$(brew --prefix llvm 2>/dev/null || echo /usr/local/opt/llvm)"
+          if [ ! -x "$llvm_prefix/bin/llvm-objcopy" ]; then
+            if [ -d "$llvm_prefix" ] && [ ! -L "$llvm_prefix" ]; then
+              sudo -n rm -rf "$llvm_prefix"
+            fi
+            sudo -n mkdir -p "$(dirname "$llvm_prefix")"
+            sudo -n ln -sfn "$CONDA/env" "$llvm_prefix"
+            echo "linked $llvm_prefix -> $CONDA/env (conda-forge LLVM)"
+          fi
+          "$llvm_prefix/bin/llvm-objcopy" --version | head -1
+          "$llvm_prefix/bin/llvm-objdump" --version | head -1
+          # mtools: tiny source build (not on conda-forge)
+          curl -fsSL "https://ftp.gnu.org/gnu/mtools/mtools-4.0.50.tar.gz" -o /tmp/mtools.tar.gz
+          tar -xzf /tmp/mtools.tar.gz -C /tmp
+          ( cd /tmp/mtools-4.0.50 && ./configure --prefix="$CONDA/env" >/dev/null && make -j4 >/dev/null && make install >/dev/null )
+          # ipsw: official x86_64 release tarball
+          mkdir -p "$CONDA/ipsw"
+          curl -fsSL "https://github.com/blacktop/ipsw/releases/download/v3.1.763/ipsw_3.1.763_macOS_x86_64.tar.gz" | tar -xz -C "$CONDA/ipsw"
+          # uefi-toolchain symlinks expected by package.sh
           TOOLCHAIN_DIR="$(pwd)/uefi-toolchain"
           mkdir -p "$TOOLCHAIN_DIR"
           for name in clang llvm-lib llvm-rc llvm-nm llvm-objcopy; do
-            ln -sf "$LLVM_PREFIX/bin/$name" "$TOOLCHAIN_DIR/$name"
+            if [ -x "$CONDA/env/bin/$name" ]; then ln -sf "$CONDA/env/bin/$name" "$TOOLCHAIN_DIR/$name"; else echo "note: no $name in conda env"; fi
           done
-          ln -sf "$LLD_PREFIX/bin/lld-link" "$TOOLCHAIN_DIR/lld-link"
+          for lld in lld-link ld64.lld; do
+            if [ -x "$CONDA/env/bin/$lld" ]; then ln -sf "$CONDA/env/bin/$lld" "$TOOLCHAIN_DIR/lld-link"; break; fi
+          done
           echo "CLANG_BIN=$TOOLCHAIN_DIR/" >> "$GITHUB_ENV"
           echo "NATIVE_METAL_DIR=$(pwd)/NativeMetal" >> "$GITHUB_ENV"
           echo "UNIXNU_NATIVEMETAL_DIR=$(pwd)/NativeMetal" >> "$GITHUB_ENV"
-
+          brew install openssl@3 >/dev/null 2>&1 || true
           RUST_CHANNEL="stable"
           if [ -f "NativeMetal/rust-toolchain.toml" ]; then
             PARSED=$(python3 - <<'PY'
@@ -203,8 +222,21 @@ jobs:
             )
             [ -n "$PARSED" ] && RUST_CHANNEL="$PARSED"
           fi
-          rustup toolchain install "$RUST_CHANNEL" --profile minimal --component rust-src
-          rustup default "$RUST_CHANNEL"
+          curl -fsSL "https://static.rust-lang.org/rustup/dist/x86_64-apple-darwin/rustup-init" -o /tmp/rustup-init
+          chmod +x /tmp/rustup-init
+          /tmp/rustup-init -y --no-modify-path --profile minimal --default-toolchain "$RUST_CHANNEL" --component rust-src
+          {
+            echo "$HOME/.cargo/bin"
+            echo "$CONDA/env/bin"
+            echo "$CONDA/ipsw"
+          } >> "$GITHUB_PATH"
+          export PATH="$CONDA/env/bin:$CONDA/ipsw:$HOME/.cargo/bin:$PATH"
+          for t in clang clang++ ld64.lld llvm-objcopy llvm-lipo mformat mcopy ipsw; do command -v "$t" || echo "note: $t not in PATH"; done
+          ok=1
+          for t in clang xcodebuild make ninja cmake dtc mformat mcopy ipsw zstd; do
+            command -v "$t" >/dev/null || { echo "missing tool: $t"; ok=0; }
+          done
+          [ "$ok" = 1 ]
 
       - name: Identify kernel SDK cache
         id: kernel-sdk
