@@ -171,7 +171,7 @@ jobs:
             device/drivers/Ath12kWifi/deps
             device/.cache/firmware
 
-      - name: Install build tools (Intel: conda-forge toolchain, no brew llvm source build)
+      - name: Install build tools (Intel conda-forge toolchain, no brew llvm source build)
         run: |
           set -euo pipefail
           CONDA="$HOME/mamba"
