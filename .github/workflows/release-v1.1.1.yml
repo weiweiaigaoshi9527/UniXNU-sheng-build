@@ -285,12 +285,13 @@ jobs:
           DEFCONFIG: ${{ steps.refs.outputs.defconfig }}
           UNIXNU_ROOT: ${{ github.workspace }}/UniXNU
         run: |
-          ./unixnu defconfig "$DEFCONFIG" -D ../device --os macos-27
-          ./unixnu fetch --os macos-27
+          retry() { for a in 1 2 3; do "$@" && return 0; echo "attempt $a failed: $*"; sleep 15; done; return 1; }
+          retry ./unixnu defconfig "$DEFCONFIG" -D ../device --os macos-27
+          retry ./unixnu fetch --os macos-27
           if [ '${{ inputs.root_storage }}' = true ]; then
-            python3 ../device/scripts/prepare-macos-install.py
+            retry python3 ../device/scripts/prepare-macos-install.py
           else
-            python3 ../device/scripts/prepare-macos-install.py --reuse-policies
+            retry python3 ../device/scripts/prepare-macos-install.py --reuse-policies
           fi
 
       - name: Build images
