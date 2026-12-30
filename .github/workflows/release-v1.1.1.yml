@@ -207,17 +207,17 @@ jobs:
           for lld in lld-link ld64.lld; do
             if [ -x "$CONDA/env/bin/$lld" ]; then ln -sf "$CONDA/env/bin/$lld" "$TOOLCHAIN_DIR/lld-link"; break; fi
           done
-          # The synthetic (host-arch) Mesa build in build-native-metal-plugin.py defines HAVE_SPIRV_TOOLS when
-          # meson finds the conda-forge SPIRV-Tools package, but its compile line has no -I for
-          # spirv-tools/libspirv.h.  Expose the header via the SDK include dir (already on that compile line)
-          # plus CPATH, and the dylibs via LIBRARY_PATH for the link step.
+          # The host-arch Mesa build (mesa-compiler-host) defines HAVE_SPIRV_TOOLS when meson finds the
+          # conda-forge SPIRV-Tools package, but its compile line has no -I for spirv-tools/libspirv.h.
+          # Expose the header via the SDK include dir (already on that compile line) plus CPATH.
+          # Do NOT export LIBRARY_PATH=$CONDA/env/lib: it leaks conda's x86_64 libc++.dylib into the arm64e
+          # NativeAdrenoMetal bundle link (ld: ignoring file ... found architecture 'x86_64').
           SDK_PATH="$(xcrun --show-sdk-path)"
           if [ -d "$CONDA/env/include/spirv-tools" ] && [ ! -e "$SDK_PATH/usr/include/spirv-tools" ]; then
             sudo -n ln -s "$CONDA/env/include/spirv-tools" "$SDK_PATH/usr/include/spirv-tools" || true
           fi
           ls -ld "$SDK_PATH/usr/include/spirv-tools" || true
           echo "CPATH=$CONDA/env/include" >> "$GITHUB_ENV"
-          echo "LIBRARY_PATH=$CONDA/env/lib" >> "$GITHUB_ENV"
           echo "CLANG_BIN=$TOOLCHAIN_DIR/" >> "$GITHUB_ENV"
           echo "NATIVE_METAL_DIR=$(pwd)/NativeMetal" >> "$GITHUB_ENV"
           echo "UNIXNU_NATIVEMETAL_DIR=$(pwd)/NativeMetal" >> "$GITHUB_ENV"
