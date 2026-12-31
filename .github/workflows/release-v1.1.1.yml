@@ -201,8 +201,19 @@ jobs:
           # uefi-toolchain symlinks expected by package.sh
           TOOLCHAIN_DIR="$(pwd)/uefi-toolchain"
           mkdir -p "$TOOLCHAIN_DIR"
-          for name in clang llvm-lib llvm-rc llvm-nm llvm-objcopy; do
+          for name in llvm-lib llvm-rc llvm-nm llvm-objcopy; do
             if [ -x "$CONDA/env/bin/$name" ]; then ln -sf "$CONDA/env/bin/$name" "$TOOLCHAIN_DIR/$name"; else echo "note: no $name in conda env"; fi
+          done
+          # conda-forge clang is newer than the clang the firmware was written for: EDK2 BaseTools compiles
+          # with -Wall -Werror and trips on -Wunused-but-set-global (Elf32Convert.c mPhdrBase).  Wrap
+          # clang/clang++ so every firmware compile appends the suppression flags.
+          for name in clang clang++; do
+            if [ -x "$CONDA/env/bin/$name" ]; then
+              printf '#!/bin/bash\nexec "%s" "$@" -Wno-unused-but-set-global -Wno-unused-but-set-variable\n' "$CONDA/env/bin/$name" > "$TOOLCHAIN_DIR/$name"
+              chmod +x "$TOOLCHAIN_DIR/$name"
+            else
+              echo "note: no $name in conda env"
+            fi
           done
           for lld in lld-link ld64.lld; do
             if [ -x "$CONDA/env/bin/$lld" ]; then ln -sf "$CONDA/env/bin/$lld" "$TOOLCHAIN_DIR/lld-link"; break; fi
@@ -218,6 +229,7 @@ jobs:
           fi
           ls -ld "$SDK_PATH/usr/include/spirv-tools" || true
           echo "CPATH=$CONDA/env/include" >> "$GITHUB_ENV"
+          echo "EXTRA_OPTFLAGS=-Wno-unused-but-set-global -Wno-unused-but-set-variable" >> "$GITHUB_ENV"
           echo "CLANG_BIN=$TOOLCHAIN_DIR/" >> "$GITHUB_ENV"
           echo "NATIVE_METAL_DIR=$(pwd)/NativeMetal" >> "$GITHUB_ENV"
           echo "UNIXNU_NATIVEMETAL_DIR=$(pwd)/NativeMetal" >> "$GITHUB_ENV"
